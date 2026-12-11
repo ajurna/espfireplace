@@ -10,9 +10,15 @@ namespace {
 fabgl::VGA16Controller display;
 Fire                   fire;
 
-// 640x480 in 16 colours needs ~150 KB of internal DMA RAM for the framebuffer
-// (VGA DMA can't read PSRAM). Drop to VGA_320x200_75Hz if Wi-Fi etc. need room.
-#define DISPLAY_MODE VGA_640x480_60Hz
+// 16:9 for widescreen monitors: 640x360 sent with standard CEA 1280x720@60
+// timing (half the 74.25 MHz pixel clock, each line doubled), so the monitor
+// sees ordinary 720p and scales it to fill the panel. Vertical values are in
+// doubled lines: 360*2 = 720 visible, 375*2 = 750 total.
+// The framebuffer needs ~115 KB of internal DMA RAM (VGA DMA can't read PSRAM).
+#define MODE_640x360_60Hz "\"640x360@60Hz\" 37.125 640 695 715 825 360 362 365 375 +HSync +VSync DoubleScan"
+
+// If the monitor won't lock on to the mode above, fall back to VGA_640x480_60Hz.
+#define DISPLAY_MODE MODE_640x360_60Hz
 
 constexpr uint32_t kFrameMs = 33;  // ~30 fps cap; a slower step looks more like real flames
 
