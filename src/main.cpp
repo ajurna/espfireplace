@@ -4,6 +4,7 @@
 
 #include "fabgl.h"
 #include "fire.h"
+#include "monitor_power.h"
 #include "net.h"
 
 namespace {
@@ -56,6 +57,24 @@ void setup()
 
 void loop()
 {
+  // Once the fire has burnt out, let the monitor sleep; wake it as soon as
+  // the fire is turned back on, so it grows from black while the monitor
+  // comes up.
+  if (monitor_power::isStandby()) {
+    if (!fire.wantsHeat()) {
+      delay(50);
+      return;
+    }
+    Serial.println("espfireplace: waking monitor");
+    monitor_power::wake();
+    frames     = 0;
+    statsStart = millis();
+  } else if (fire.isOut()) {
+    Serial.println("espfireplace: fire out, monitor to standby");
+    monitor_power::standby();
+    return;
+  }
+
   uint32_t start = millis();
   fire.step();
   uint32_t spent = millis() - start;

@@ -114,6 +114,7 @@ void Fire::step()
 // step, drifting left or right at random.
 void Fire::stepRising()
 {
+  uint8_t any = 0;
   for (int y = 0; y < m_height - 1; ++y) {
     uint8_t *       dst = m_heat + y * m_width;
     const uint8_t * src = m_prev + (y + 1) * m_width;
@@ -123,14 +124,18 @@ void Fire::stepRising()
       if (sx < 0)        sx = 0;
       if (sx >= m_width) sx = m_width - 1;
       dst[x] = coolDown(src[sx], r);
+      any   |= dst[x];
     }
     drawRow(y);
   }
 
   uint8_t * bottom = m_heat + (m_height - 1) * m_width;
-  for (int x = 0; x < m_width; ++x)
+  for (int x = 0; x < m_width; ++x) {
     bottom[x] = baseHeat();
+    any      |= bottom[x];
+  }
   drawRow(m_height - 1);
+  m_anyHeat = any != 0;
 }
 
 // Portrait: the base is the first or last column, and heat moves one pixel
@@ -147,6 +152,7 @@ void Fire::stepSideways()
   const int  first = cw ? 0 : 1;
   const int  last  = cw ? m_width - 2 : m_width - 1;
 
+  uint8_t any = 0;
   for (int y = 0; y < m_height; ++y) {
     const uint8_t * rows[3] = {
       m_prev + (y > 0 ? y - 1 : y) * m_width,
@@ -157,10 +163,13 @@ void Fire::stepSideways()
     for (int x = first; x <= last; ++x) {
       uint32_t r = rand();
       dst[x] = coolDown(rows[(r >> 8) % 3][x + from], r);
+      any   |= dst[x];
     }
     dst[base] = baseHeat();
+    any      |= dst[base];
     drawRow(y);
   }
+  m_anyHeat = any != 0;
 }
 
 // VGA16 packs two pixels per byte, even x in the high nibble.
