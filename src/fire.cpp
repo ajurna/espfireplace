@@ -60,7 +60,7 @@ void Fire::setIntensity(float intensity)
 {
   if (intensity < 0) intensity = 0;
   if (intensity > 1) intensity = 1;
-  m_source = (uint8_t) (intensity * kMaxHeat + 0.5f);
+  m_target = (uint8_t) (intensity * kMaxHeat + 0.5f);
 }
 
 // xorshift32: cheap enough to call once per pixel per frame.
@@ -91,6 +91,14 @@ void Fire::step()
 {
   if (!m_heat || !m_prev)
     return;
+
+  // Ease towards the target: ~3 s from out to full blaze at 30 fps.
+  constexpr int kRamp = 3;
+  int target = m_target;
+  if (m_source < target)
+    m_source = m_source + kRamp < target ? m_source + kRamp : target;
+  else if (m_source > target)
+    m_source = m_source - kRamp > target ? m_source - kRamp : target;
 
   uint8_t * t = m_prev;
   m_prev = m_heat;

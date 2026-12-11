@@ -4,6 +4,7 @@
 
 #include "fabgl.h"
 #include "fire.h"
+#include "net.h"
 
 namespace {
 
@@ -48,6 +49,8 @@ void setup()
   Serial.printf("espfireplace: %dx%d, free internal %u, free PSRAM %u\n",
                 display.getViewPortWidth(), display.getViewPortHeight(),
                 heap_caps_get_free_size(MALLOC_CAP_INTERNAL), ESP.getFreePsram());
+
+  net::begin(fire);
   statsStart = millis();
 }
 

@@ -28,7 +28,8 @@ public:
   // Advances the simulation one step and writes it to the screen.
   void step();
 
-  // 0 = fire dies down, 1 = full blaze.
+  // 0 = fire dies down, 1 = full blaze. The fire eases towards the new level
+  // over a few seconds. Safe to call from another task or core.
   void setIntensity(float intensity);
 
 private:
@@ -48,6 +49,7 @@ private:
   uint8_t * m_heat   = nullptr;   // current frame, drawn to the screen
   uint8_t * m_prev   = nullptr;   // previous frame
   uint8_t   m_source = kMaxHeat;  // heat fed in at the base of the fire
+  volatile uint8_t m_target = kMaxHeat;  // m_source eases towards this
   uint16_t  m_coolQ8 = 256;       // average cooling per cell travelled, in 1/256ths
   uint32_t  m_rng    = 0x9E3779B9u;
 };
