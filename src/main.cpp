@@ -20,6 +20,10 @@ Fire                   fire;
 // If the monitor won't lock on to the mode above, fall back to VGA_640x480_60Hz.
 #define DISPLAY_MODE MODE_640x360_60Hz
 
+// How the monitor is mounted. If the flames burn downwards, swap
+// PortraitClockwise and PortraitCounterCW.
+constexpr Orientation kOrientation = Orientation::PortraitClockwise;
+
 constexpr uint32_t kFrameMs = 33;  // ~30 fps cap; a slower step looks more like real flames
 
 uint32_t frames      = 0;
@@ -36,7 +40,7 @@ void setup()
   display.begin();
   display.setResolution(DISPLAY_MODE);
 
-  if (!fire.begin(display)) {
+  if (!fire.begin(display, kOrientation)) {
     Serial.println("espfireplace: out of memory for fire buffer");
     for (;;) delay(1000);
   }
