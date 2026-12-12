@@ -1,3 +1,6 @@
+// The per-cell loops below dominate the frame time; the default is -Os.
+#pragma GCC optimize("O2")
+
 #include "fire.h"
 
 #include <stdlib.h>
@@ -27,14 +30,44 @@ uint8_t * allocHeat(size_t size)
   return p;
 }
 
+// xorshift32: cheap enough to call once per cell per frame. The step loops keep
+// the state in a local so it stays in a register.
+inline uint32_t nextRand(uint32_t & s)
+{
+  s ^= s << 13;
+  s ^= s >> 17;
+  s ^= s << 5;
+  return s;
+}
+
+// 0, 1 or 2, from bits 8-15 of r (the low 8 bits are used by coolDown()).
+inline int drift(uint32_t r)
+{
+  return (((r >> 8) & 0xff) * 3) >> 8;
+}
+
+// floor(cool + U[0,1)) averages exactly coolQ8 / 256 per cell.
+inline uint8_t coolDown(int heat, int coolQ8, uint32_t r)
+{
+  int h = heat - ((coolQ8 + (int) (r & 0xff)) >> 8);
+  return h < 0 ? 0 : h;
+}
+
+// Heat fed in at the base of the fire, with a little flicker.
+inline uint8_t baseHeat(int source, uint32_t r)
+{
+  int h = source - (int) (r & 31);
+  return h < 0 ? 0 : h;
+}
+
 }  // namespace
 
 bool Fire::begin(fabgl::VGA16Controller & display, Orientation orientation)
 {
   m_display     = &display;
   m_orientation = orientation;
-  m_width       = display.getViewPortWidth();
-  m_height      = display.getViewPortHeight();
+  m_width       = display.getViewPortWidth() / 2;
+  m_height      = display.getViewPortHeight() / 2;
 
   heap_caps_free(m_heat);
   heap_caps_free(m_prev);
@@ -63,30 +96,6 @@ void Fire::setIntensity(float intensity)
   m_target = (uint8_t) (intensity * kMaxHeat + 0.5f);
 }
 
-// xorshift32: cheap enough to call once per pixel per frame.
-uint32_t Fire::rand()
-{
-  m_rng ^= m_rng << 13;
-  m_rng ^= m_rng >> 17;
-  m_rng ^= m_rng << 5;
-  return m_rng;
-}
-
-// floor(cool + U[0,1)) averages exactly m_coolQ8 / 256 per cell. Uses the low
-// 8 bits of r; callers take the drift from the bits above.
-inline uint8_t Fire::coolDown(int heat, uint32_t r) const
-{
-  int h = heat - (int) ((m_coolQ8 + (r & 0xff)) >> 8);
-  return h < 0 ? 0 : h;
-}
-
-// Heat fed in at the base of the fire, with a little flicker.
-inline uint8_t Fire::baseHeat()
-{
-  int h = m_source - (int) (rand() & 31);
-  return h < 0 ? 0 : h;
-}
-
 void Fire::step()
 {
   if (!m_heat || !m_prev)
@@ -110,38 +119,47 @@ void Fire::step()
     stepSideways();
 }
 
-// Landscape: the base is the bottom scanline and heat moves up one row per
-// step, drifting left or right at random.
+// Landscape: the base is the bottom row and heat moves up one row per step,
+// drifting left or right at random.
 void Fire::stepRising()
 {
-  uint8_t any = 0;
+  const int width  = m_width;
+  const int coolQ8 = m_coolQ8;
+  uint32_t  rng    = m_rng;
+  uint32_t  any    = 0;
+
   for (int y = 0; y < m_height - 1; ++y) {
-    uint8_t *       dst = m_heat + y * m_width;
-    const uint8_t * src = m_prev + (y + 1) * m_width;
-    for (int x = 0; x < m_width; ++x) {
-      uint32_t r  = rand();
-      int      sx = x + (int) ((r >> 8) % 3) - 1;
-      if (sx < 0)        sx = 0;
-      if (sx >= m_width) sx = m_width - 1;
-      dst[x] = coolDown(src[sx], r);
-      any   |= dst[x];
+    uint8_t *       dst = m_heat + y * width;
+    const uint8_t * src = m_prev + (y + 1) * width;
+    for (int x = 0; x < width; ++x) {
+      uint32_t r  = nextRand(rng);
+      int      sx = x + drift(r) - 1;
+      if (sx < 0)      sx = 0;
+      if (sx >= width) sx = width - 1;
+      uint8_t h = coolDown(src[sx], coolQ8, r);
+      dst[x] = h;
+      any   |= h;
     }
-    drawRow(y);
+    if (y > 0)
+      drawRow(y - 1);
   }
 
-  uint8_t * bottom = m_heat + (m_height - 1) * m_width;
-  for (int x = 0; x < m_width; ++x) {
-    bottom[x] = baseHeat();
+  uint8_t * bottom = m_heat + (m_height - 1) * width;
+  for (int x = 0; x < width; ++x) {
+    bottom[x] = baseHeat(m_source, nextRand(rng));
     any      |= bottom[x];
   }
+  drawRow(m_height - 2);
   drawRow(m_height - 1);
+
+  m_rng     = rng;
   m_anyHeat = any != 0;
 }
 
-// Portrait: the base is the first or last column, and heat moves one pixel
-// along the scanline per step, drifting to the scanline above or below at
-// random. Every read is from one of three neighbouring rows of the previous
-// frame, so memory access stays sequential.
+// Portrait: the base is the first or last column, and heat moves one cell
+// along the row per step, drifting to the row above or below at random. Every
+// read is from one of three neighbouring rows of the previous frame, so memory
+// access stays sequential.
 void Fire::stepSideways()
 {
   // Clockwise: the viewer's top is x = 0, so the base is the last column and
@@ -152,31 +170,53 @@ void Fire::stepSideways()
   const int  first = cw ? 0 : 1;
   const int  last  = cw ? m_width - 2 : m_width - 1;
 
-  uint8_t any = 0;
+  const int coolQ8 = m_coolQ8;
+  uint32_t  rng    = m_rng;
+  uint32_t  any    = 0;
+
   for (int y = 0; y < m_height; ++y) {
     const uint8_t * rows[3] = {
-      m_prev + (y > 0 ? y - 1 : y) * m_width,
-      m_prev + y * m_width,
-      m_prev + (y < m_height - 1 ? y + 1 : y) * m_width,
+      m_prev + (y > 0 ? y - 1 : y) * m_width + from,
+      m_prev + y * m_width + from,
+      m_prev + (y < m_height - 1 ? y + 1 : y) * m_width + from,
     };
     uint8_t * dst = m_heat + y * m_width;
     for (int x = first; x <= last; ++x) {
-      uint32_t r = rand();
-      dst[x] = coolDown(rows[(r >> 8) % 3][x + from], r);
-      any   |= dst[x];
+      uint32_t r = nextRand(rng);
+      uint8_t  h = coolDown(rows[drift(r)][x], coolQ8, r);
+      dst[x] = h;
+      any   |= h;
     }
-    dst[base] = baseHeat();
+    dst[base] = baseHeat(m_source, nextRand(rng));
     any      |= dst[base];
-    drawRow(y);
+    if (y > 0)
+      drawRow(y - 1);
   }
+  drawRow(m_height - 1);
+
+  m_rng     = rng;
   m_anyHeat = any != 0;
 }
 
-// VGA16 packs two pixels per byte, even x in the high nibble.
+// VGA16 packs two pixels per byte, even x in the high nibble, so a cell is one
+// byte on each of two scanlines. The cell's own heat goes in its top-left pixel
+// and the other three are averages with the cells to the right and below.
 void Fire::drawRow(int y)
 {
-  uint8_t *       row  = m_display->getScanline(y);
-  const uint8_t * heat = m_heat + y * m_width;
-  for (int x = 0; x < m_width; x += 2)
-    row[x >> 1] = (heat[x] & 0xf0) | (heat[x + 1] >> 4);
+  uint8_t *       top    = m_display->getScanline(y * 2);
+  uint8_t *       bottom = m_display->getScanline(y * 2 + 1);
+  const uint8_t * heat   = m_heat + y * m_width;
+  const uint8_t * below  = y < m_height - 1 ? heat + m_width : heat;
+
+  uint32_t a = heat[0];
+  uint32_t c = below[0];
+  for (int x = 0; x < m_width; ++x) {
+    int      next = x < m_width - 1 ? x + 1 : x;
+    uint32_t b    = heat[next];
+    uint32_t d    = below[next];
+    top[x]    = (a & 0xf0) | ((a + b) >> 5);
+    bottom[x] = (((a + c) >> 1) & 0xf0) | ((a + b + c + d) >> 6);
+    a = b;
+    c = d;
+  }
 }

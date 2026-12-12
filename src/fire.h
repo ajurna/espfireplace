@@ -12,10 +12,10 @@ enum class Orientation {
 };
 
 // Classic "spreading heat" fire simulation, rendered straight into a
-// 16-colour VGA16Controller framebuffer. The heat map is stored in the
-// framebuffer's own layout, and only the direction heat travels changes with
-// orientation, so drawing stays a straight copy whichever way the monitor is
-// mounted.
+// 16-colour VGA16Controller framebuffer. Each heat cell covers 2x2 pixels, which
+// is what lets the ESP32 keep up 30 fps; drawing blends neighbouring cells so
+// the flames don't look blocky. The heat map has the framebuffer's orientation,
+// and only the direction heat travels changes with how the monitor is mounted.
 class Fire {
 public:
   static constexpr int     kLevels     = 16;    // palette entries
@@ -39,16 +39,13 @@ public:
   bool wantsHeat() const { return m_target > 0; }
 
 private:
-  uint32_t rand();
-  uint8_t  coolDown(int heat, uint32_t r) const;
-  uint8_t  baseHeat();
-  void     stepRising();   // heat travels towards row 0
-  void     stepSideways(); // heat travels along each scanline
-  void     drawRow(int y);
+  void stepRising();   // heat travels towards row 0
+  void stepSideways(); // heat travels along each scanline
+  void drawRow(int y); // draws cell row y, blending into row y + 1
 
   fabgl::VGA16Controller * m_display = nullptr;
   Orientation m_orientation = Orientation::Landscape;
-  int       m_width  = 0;
+  int       m_width  = 0;   // in cells, half the screen's pixels
   int       m_height = 0;
   // Double-buffered so every cell reads the previous frame, whichever
   // direction heat travels.
