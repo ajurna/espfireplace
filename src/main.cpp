@@ -6,6 +6,7 @@
 #include "fire.h"
 #include "monitor_power.h"
 #include "net.h"
+#include "sound.h"
 
 namespace {
 
@@ -55,6 +56,9 @@ void setup()
                 display.getViewPortWidth(), display.getViewPortHeight(),
                 heap_caps_get_free_size(MALLOC_CAP_INTERNAL), ESP.getFreePsram());
 
+  if (!sound::begin())
+    Serial.println("espfireplace: no sound");
+
   net::begin(fire);
   statsStart = millis();
 }
@@ -76,11 +80,13 @@ void loop()
   } else if (fire.isOut()) {
     Serial.println("espfireplace: fire out, monitor to standby");
     monitor_power::standby();
+    sound::setFire(0);
     return;
   }
 
   uint32_t start = millis();
   fire.step();
+  sound::setFire(fire.size());
   uint32_t spent = millis() - start;
   if (spent < kFrameMs)
     delay(kFrameMs - spent);

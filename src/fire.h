@@ -52,6 +52,10 @@ public:
   // True once the fire has been asked to go out and the last ember has gone.
   bool isOut() const { return m_target == 0 && m_source == 0 && !m_anyHeat && m_glow == 0; }
 
+  // How big the fire is right now, 0 .. 255. The embers still count for a bit
+  // once the flames have gone.
+  uint8_t size() const { return m_source > m_glow / 6 ? m_source : m_glow / 6; }
+
   // True when the fire has been asked to burn (intensity above zero).
   bool wantsHeat() const { return m_target > 0; }
 

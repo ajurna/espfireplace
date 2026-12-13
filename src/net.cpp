@@ -7,6 +7,7 @@
 #include <WiFi.h>
 
 #include "fire.h"
+#include "sound.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -33,6 +34,9 @@ String g_cmdTopic;
 String g_stateTopic;
 String g_availTopic;
 String g_discoveryTopic;
+String g_volumeCmdTopic;
+String g_volumeStateTopic;
+String g_volumeDiscoveryTopic;
 
 // What Home Assistant last asked for. Boots on at full blaze.
 bool    g_on         = true;
@@ -54,8 +58,30 @@ void publishState()
   g_mqtt.publish(g_stateTopic.c_str(), (const uint8_t *) buf, n, true);
 }
 
+void publishVolume()
+{
+  g_mqtt.publish(g_volumeStateTopic.c_str(), String(sound::volume()).c_str(), true);
+}
+
+void addDevice(JsonDocument & doc)
+{
+  JsonObject dev = doc["device"].to<JsonObject>();
+  dev["identifiers"].add(g_deviceId);
+  dev["name"]  = kDeviceName;
+  dev["model"] = "ESP32-SBC-FabGL";
+}
+
+void publishConfig(const String & topic, const JsonDocument & doc)
+{
+  String payload;
+  serializeJson(doc, payload);
+  if (!g_mqtt.publish(topic.c_str(), payload.c_str(), true))
+    Serial.printf("net: couldn't publish %s\n", topic.c_str());
+}
+
 // Home Assistant MQTT discovery: the fire shows up as a dimmable light, where
 // brightness is the size of the fire and off lets it burn down.
+// The crackling gets a volume slider, where 0 is mute.
 void publishDiscovery()
 {
   JsonDocument doc;
@@ -69,14 +95,23 @@ void publishDiscovery()
   doc["brightness_scale"]      = 255;
   doc["icon"]                  = "mdi:fireplace";
 
-  JsonObject dev = doc["device"].to<JsonObject>();
-  dev["identifiers"].add(g_deviceId);
-  dev["name"]  = kDeviceName;
-  dev["model"] = "ESP32-SBC-FabGL";
+  addDevice(doc);
+  publishConfig(g_discoveryTopic, doc);
 
-  String payload;
-  serializeJson(doc, payload);
-  g_mqtt.publish(g_discoveryTopic.c_str(), payload.c_str(), true);
+  JsonDocument vol;
+  vol["name"]                = "Crackle volume";
+  vol["unique_id"]           = g_deviceId + "_volume";
+  vol["command_topic"]       = g_volumeCmdTopic;
+  vol["state_topic"]         = g_volumeStateTopic;
+  vol["availability_topic"]  = g_availTopic;
+  vol["min"]                 = 0;
+  vol["max"]                 = 100;
+  vol["step"]                = 5;
+  vol["mode"]                = "slider";
+  vol["unit_of_measurement"] = "%";
+  vol["icon"]                = "mdi:volume-high";
+  addDevice(vol);
+  publishConfig(g_volumeDiscoveryTopic, vol);
 }
 
 void onMessage(char * topic, uint8_t * payload, unsigned int length)
@@ -86,7 +121,17 @@ void onMessage(char * topic, uint8_t * payload, unsigned int length)
     if (length == 6 && memcmp(payload, "online", 6) == 0) {
       publishDiscovery();
       publishState();
+      publishVolume();
     }
+    return;
+  }
+
+  if (g_volumeCmdTopic == topic) {
+    char text[8] = {};
+    memcpy(text, payload, length < sizeof text - 1 ? length : sizeof text - 1);
+    if (text[0] >= '0' && text[0] <= '9')
+      sound::setVolume(atoi(text));
+    publishVolume();
     return;
   }
 
@@ -117,9 +162,11 @@ bool connectMqtt()
   Serial.println("net: MQTT connected");
   g_mqtt.publish(g_availTopic.c_str(), "online", true);
   g_mqtt.subscribe(g_cmdTopic.c_str());
+  g_mqtt.subscribe(g_volumeCmdTopic.c_str());
   g_mqtt.subscribe(kHaStatusTopic);
   publishDiscovery();
   publishState();
+  publishVolume();
   return true;
 }
 
@@ -148,6 +195,9 @@ void netTask(void *)
   g_stateTopic     = g_deviceId + "/state";
   g_availTopic     = g_deviceId + "/availability";
   g_discoveryTopic = "homeassistant/light/" + g_deviceId + "/config";
+  g_volumeCmdTopic       = g_deviceId + "/volume/set";
+  g_volumeStateTopic     = g_deviceId + "/volume/state";
+  g_volumeDiscoveryTopic = "homeassistant/number/" + g_deviceId + "/config";
 
   g_mqtt.setServer(MQTT_HOST, MQTT_PORT);
   g_mqtt.setCallback(onMessage);
