@@ -16,8 +16,12 @@ Fire                   fire;
 // timing (half the 74.25 MHz pixel clock, each line doubled), so the monitor
 // sees ordinary 720p and scales it to fill the panel. Vertical values are in
 // doubled lines: 360*2 = 720 visible, 375*2 = 750 total.
+// Every horizontal value must be a multiple of 4: FabGL streams lines by DMA in
+// 32-bit words, and an odd length stops the output completely (no sync at all).
+// So the line is 824 pixels, not 720p's exact 825, with the clock trimmed from
+// 37.125 to 37.08 MHz to keep the 45 kHz line rate.
 // The framebuffer needs ~115 KB of internal DMA RAM (VGA DMA can't read PSRAM).
-#define MODE_640x360_60Hz "\"640x360@60Hz\" 37.125 640 695 715 825 360 362 365 375 +HSync +VSync DoubleScan"
+#define MODE_640x360_60Hz "\"640x360@60Hz\" 37.08 640 696 716 824 360 362 365 375 +HSync +VSync DoubleScan"
 
 // If the monitor won't lock on to the mode above, fall back to VGA_640x480_60Hz.
 #define DISPLAY_MODE MODE_640x360_60Hz
