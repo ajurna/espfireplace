@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <ArduinoOTA.h>
+#include <Preferences.h>
 #include <PubSubClient.h>
 #include <WiFi.h>
 
@@ -23,6 +24,7 @@ constexpr const char * kHostname       = "espfireplace";
 constexpr const char * kDeviceName     = "Fireplace";
 constexpr const char * kHaStatusTopic  = "homeassistant/status";
 constexpr uint32_t     kRetryMs        = 5000;
+constexpr uint32_t     kSaveDelayMs    = 2000;
 
 Fire *       g_fire = nullptr;
 WiFiClient   g_wifiClient;
@@ -38,9 +40,41 @@ String g_volumeCmdTopic;
 String g_volumeStateTopic;
 String g_volumeDiscoveryTopic;
 
-// What Home Assistant last asked for. Boots on at full blaze.
+// What Home Assistant last asked for. Remembered across restarts, so a power
+// cut doesn't light a fire that was off.
 bool    g_on         = true;
 uint8_t g_brightness = 255;
+
+// Saved once changes have settled, to spare the flash.
+bool     g_unsaved   = false;
+uint32_t g_changedAt = 0;
+
+void loadState()
+{
+  Preferences prefs;
+  if (!prefs.begin("fireplace"))
+    return;
+  g_on         = prefs.getBool("on", g_on);
+  g_brightness = prefs.getUChar("brightness", g_brightness);
+  prefs.end();
+  Serial.printf("net: starting %s, brightness %u\n", g_on ? "on" : "off", g_brightness);
+}
+
+void saveStateIfSettled()
+{
+  if (!g_unsaved || millis() - g_changedAt < kSaveDelayMs)
+    return;
+  g_unsaved = false;
+  Preferences prefs;
+  if (!prefs.begin("fireplace"))
+    return;
+  // Only write what's different.
+  if (!prefs.isKey("on") || prefs.getBool("on") != g_on)
+    prefs.putBool("on", g_on);
+  if (!prefs.isKey("brightness") || prefs.getUChar("brightness") != g_brightness)
+    prefs.putUChar("brightness", g_brightness);
+  prefs.end();
+}
 
 void applyState()
 {
@@ -146,6 +180,8 @@ void onMessage(char * topic, uint8_t * payload, unsigned int length)
     g_brightness = b < 1 ? 1 : b > 255 ? 255 : b;
   }
 
+  g_unsaved   = true;
+  g_changedAt = millis();
   applyState();
   publishState();
 }
@@ -234,6 +270,8 @@ void netTask(void *)
       g_mqtt.loop();
     }
 
+    saveStateIfSettled();
+
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
@@ -243,6 +281,7 @@ void netTask(void *)
 void begin(Fire & fire)
 {
   g_fire = &fire;
+  loadState();
   applyState();
   // Core 0 is where the Wi-Fi stack runs. The fire borrows that core too (see
   // parallel.h), but VGA stays on core 1.

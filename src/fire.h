@@ -91,7 +91,7 @@ private:
 
   uint8_t *  m_logs     = nullptr;  // picture of the logs, see logs::build()
 
-  uint8_t   m_source = kMaxHeat;  // heat fed in at the base of the fire
+  uint8_t   m_source = 0;         // heat fed in at the base; starts out cold
   volatile uint8_t m_target = kMaxHeat;  // m_source eases towards this
   uint8_t   m_glow   = 0;         // how brightly the logs and embers glow
   int       m_woodLevel = -1;     // brightness the wood colours were last set to

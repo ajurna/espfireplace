@@ -36,7 +36,7 @@ void soundTask(void *)
 bool begin()
 {
   Preferences prefs;
-  if (prefs.begin("fireplace", true)) {
+  if (prefs.begin("fireplace")) {
     g_volume = prefs.getInt("volume", g_volume);
     prefs.end();
   }
@@ -78,7 +78,7 @@ void setVolume(int percent)
   g_crackle.setVolume(percent / 100.0f);
 
   Preferences prefs;
-  if (prefs.begin("fireplace", false)) {
+  if (prefs.begin("fireplace")) {
     prefs.putInt("volume", percent);
     prefs.end();
   }
