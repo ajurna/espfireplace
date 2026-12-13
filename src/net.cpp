@@ -10,11 +10,7 @@
 #include "fire.h"
 #include "sound.h"
 
-#if __has_include("secrets.h")
-#include "secrets.h"
-#else
-#error "Copy include/secrets.example.h to include/secrets.h and fill in your Wi-Fi and MQTT details."
-#endif
+#include "load_config.h"
 
 namespace net {
 

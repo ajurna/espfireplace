@@ -1,6 +1,13 @@
+// Copy this file to include/config.h (which git ignores) and fill it in.
+
 #pragma once
 
-// Copy this file to include/secrets.h (which git ignores) and fill it in.
+// How the monitor is mounted, as you face it:
+//   PortraitClockwise   turned 90 degrees clockwise
+//   PortraitCounterCW   turned 90 degrees counter-clockwise
+//   Landscape           the normal way up
+// If the flames burn downwards, swap the two portrait ones.
+#define ORIENTATION    Orientation::PortraitClockwise
 
 #define WIFI_SSID      "your-wifi-name"
 #define WIFI_PASSWORD  "your-wifi-password"
