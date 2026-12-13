@@ -30,8 +30,9 @@ DRAM_ATTR const uint8_t kColour[16] = {0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7,
 // The same for two pixels at once, both packed in a byte.
 uint8_t g_colourPair[256];
 
-// The heat maps are plain CPU data, so they can live in PSRAM and leave
-// internal RAM for the framebuffer (which VGA DMA needs) and Wi-Fi.
+// For the big buffers: they're plain CPU data, so they can live in PSRAM and
+// leave internal RAM for the framebuffer (which VGA DMA needs) and Wi-Fi. Wi-Fi
+// fails to start with 88 KB of internal RAM free, so keep well clear of that.
 uint8_t * allocHeat(size_t size)
 {
   uint8_t * p = (uint8_t *) heap_caps_calloc(size, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -99,8 +100,9 @@ bool Fire::begin(fabgl::VGA16Controller & display, Orientation orientation)
   size_t size = (size_t) m_lanes * m_length;
   m_heat = allocHeat(size);
   m_prev = allocHeat(size);
-  if (!parallel::begin() || !m_heat || !m_prev
-      || !allocTable(m_logs, m_lanes * logs::kCells * 4)
+  heap_caps_free(m_logs);
+  m_logs = allocHeat((size_t) m_lanes * logs::kCells * 4);
+  if (!parallel::begin() || !m_heat || !m_prev || !m_logs
       || !allocTable(m_used, m_lanes) || !allocTable(m_prevUsed, m_lanes)
       || !allocTable(m_drawn, m_lanes) || !allocTable(m_laneCool, m_lanes)
       || !allocTable(m_laneHeat, m_lanes) || !allocTable(m_lanePull, m_lanes)
