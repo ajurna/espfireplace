@@ -2,6 +2,8 @@
 
 #include <stdint.h>
 
+#include "parallel.h"
+
 namespace fabgl { class VGA16Controller; }
 
 // Which way the monitor is mounted, as seen by someone facing it.
@@ -11,16 +13,31 @@ enum class Orientation {
   PortraitCounterCW,  // monitor turned 90° counter-clockwise: the signal's right edge is at the top
 };
 
-// Classic "spreading heat" fire simulation, rendered straight into a
-// 16-colour VGA16Controller framebuffer. Each heat cell covers 2x2 pixels, which
-// is what lets the ESP32 keep up 30 fps; drawing blends neighbouring cells so
-// the flames don't look blocky. The heat map has the framebuffer's orientation,
-// and only the direction heat travels changes with how the monitor is mounted.
+// Fire simulation, rendered straight into a 16-colour VGA16Controller
+// framebuffer. Heat is fed in along the bottom and rises, cooling as it goes.
+// What makes it look like flames rather than a flat wall of heat:
+//   - a hearth shape: the middle burns hotter and higher than the sides
+//   - noise that drifts upwards and cools some parts faster, leaving tongues
+//   - air drawn in towards the middle, plus a wavering sideways sway
+//
+// The heat map is stored in "lanes": one lane per cell across the fire, each
+// running from the base upwards. Only drawing depends on how the monitor is
+// mounted. Each cell covers 2x2 pixels, blended with its neighbours, and cells
+// above the flames are skipped, and both cores share the work; together that
+// lets the ESP32 keep up 30 fps.
 class Fire {
 public:
-  static constexpr int     kLevels     = 16;    // palette entries
-  static constexpr uint8_t kMaxHeat    = 255;   // heat is 8-bit; colour = heat >> 4
-  static constexpr float   kFlameReach = 0.8f;  // flame height as a fraction of the screen
+  static constexpr uint8_t kMaxHeat = 255;   // heat is 8-bit
+
+  // Shape of the fire. These are the ones to play with.
+  static constexpr float kFlameReach = 0.80f;  // typical height of the middle, as a fraction of the screen
+  static constexpr float kBedWidth   = 1.08f;  // width of the base, as a fraction of the screen
+  static constexpr float kSideHeight = 0.50f;  // height at the sides relative to the middle
+  static constexpr float kRagged     = 0.75f;  // 0 = smooth dome, 1 = deeply split tongues
+  static constexpr float kPull       = 0.35f;  // how strongly flames lean in towards the middle
+  static constexpr float kSway       = 0.60f;  // how far flames waver from side to side
+  static constexpr int   kFront      = 13;     // flames in front of the logs: 0 = none, 16 = hide the logs
+  static constexpr int   kRise       = 3;      // cells climbed per step: flame speed
 
   // Allocates the heat buffers and installs the fire palette.
   bool begin(fabgl::VGA16Controller & display, Orientation orientation = Orientation::Landscape);
@@ -33,27 +50,48 @@ public:
   void setIntensity(float intensity);
 
   // True once the fire has been asked to go out and the last ember has gone.
-  bool isOut() const { return m_target == 0 && m_source == 0 && !m_anyHeat; }
+  bool isOut() const { return m_target == 0 && m_source == 0 && !m_anyHeat && m_glow == 0; }
 
   // True when the fire has been asked to burn (intensity above zero).
   bool wantsHeat() const { return m_target > 0; }
 
 private:
-  void stepRising();   // heat travels towards row 0
-  void stepSideways(); // heat travels along each scanline
-  void drawRow(int y); // draws cell row y, blending into row y + 1
+  static constexpr int kSegShift  = 3;    // noise and sway change every 8 cells
+  static constexpr int kNoiseLen  = 64;   // noise length in segments; wraps around
+  static constexpr int kMaxSegs   = 64;   // enough for a lane of 512 cells
+
+  void buildShape();
+  void buildNoise();
+  void updateSway();
+  void updateGlow();
+  void stepLane(int lane, uint32_t & rng);
+  void drawLane(int lane);   // blends into lane + 1, which must be up to date
 
   fabgl::VGA16Controller * m_display = nullptr;
   Orientation m_orientation = Orientation::Landscape;
-  int       m_width  = 0;   // in cells, half the screen's pixels
-  int       m_height = 0;
-  // Double-buffered so every cell reads the previous frame, whichever
-  // direction heat travels.
+  int       m_lanes  = 0;         // cells across the fire
+  int       m_length = 0;         // cells from the base to the top of the screen
+  // Double-buffered so every cell reads the previous frame.
   uint8_t * m_heat   = nullptr;   // current frame, drawn to the screen
   uint8_t * m_prev   = nullptr;   // previous frame
+  // Cells in use per lane, counted from the base. Everything above is zero.
+  uint16_t * m_used     = nullptr;  // for m_heat
+  uint16_t * m_prevUsed = nullptr;  // for m_prev
+  uint16_t * m_drawn    = nullptr;  // for the screen
+  // Per-lane shape.
+  uint16_t * m_laneCool = nullptr;  // average cooling per step, in 1/256ths
+  uint8_t *  m_laneHeat = nullptr;  // heat fed in, 255 = all of m_source
+  int16_t *  m_lanePull = nullptr;  // sideways drift, in 1/256 cells per step
+  uint8_t *  m_noise    = nullptr;  // [lane][segment] cooling factor, 128 = 1x
+  int16_t    m_sway[kMaxSegs] = {}; // sideways drift by height, 1/256 cells per step
+
+  uint8_t *  m_logs     = nullptr;  // picture of the logs, see logs::build()
+
   uint8_t   m_source = kMaxHeat;  // heat fed in at the base of the fire
   volatile uint8_t m_target = kMaxHeat;  // m_source eases towards this
+  uint8_t   m_glow   = 0;         // how brightly the logs and embers glow
+  int       m_woodLevel = -1;     // brightness the wood colours were last set to
   bool      m_anyHeat = true;     // did the last step leave any heat on screen?
-  uint16_t  m_coolQ8 = 256;       // average cooling per cell travelled, in 1/256ths
-  uint32_t  m_rng    = 0x9E3779B9u;
+  uint32_t  m_time   = 0;         // steps since start
+  uint32_t  m_rng[parallel::kWorkers] = {0x9E3779B9u, 0x7F4A7C15u};
 };

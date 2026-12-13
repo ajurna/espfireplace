@@ -194,7 +194,8 @@ void begin(Fire & fire)
 {
   g_fire = &fire;
   applyState();
-  // Core 0 is where the Wi-Fi stack runs; the fire and VGA stay on core 1.
+  // Core 0 is where the Wi-Fi stack runs. The fire borrows that core too (see
+  // parallel.h), but VGA stays on core 1.
   xTaskCreatePinnedToCore(netTask, "net", 8192, nullptr, 1, nullptr, 0);
 }
 

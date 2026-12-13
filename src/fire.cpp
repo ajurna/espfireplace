@@ -3,31 +3,50 @@
 
 #include "fire.h"
 
-#include <stdlib.h>
+#include <math.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 
 #include "fabgl.h"
+#include "logs.h"
 
 namespace {
 
-// Black -> deep red -> orange -> yellow -> near white.
-const fabgl::RGB888 kPalette[Fire::kLevels] = {
-  {  0,   0,   0}, { 32,   4,   0}, { 64,   8,   0}, { 96,  12,   0},
-  {128,  16,   0}, {160,  24,   0}, {192,  32,   0}, {224,  48,   0},
-  {255,  64,   0}, {255,  96,   0}, {255, 128,   0}, {255, 160,   0},
-  {255, 192,  32}, {255, 224,  64}, {255, 240, 128}, {255, 255, 200},
+// Black -> deep red -> orange -> yellow -> white. VGA has four levels per
+// channel (0, 85, 170, 255), so these are all the steps there are. The rest of
+// the 16 palette entries are the logs'.
+constexpr int kFireColours = logs::kFirstWood;
+const fabgl::RGB888 kPalette[kFireColours] = {
+  {  0,   0,   0}, { 85,   0,   0}, {170,   0,   0}, {255,   0,   0},
+  {255,  85,   0}, {255, 170,   0}, {255, 255,   0}, {255, 255,  85},
+  {255, 255, 170}, {255, 255, 255},
 };
 
+// Heat / 16 to palette entry.
+DRAM_ATTR const uint8_t kColour[16] = {0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9};
+
+// The same for two pixels at once, both packed in a byte.
+uint8_t g_colourPair[256];
+
 // The heat maps are plain CPU data, so they can live in PSRAM and leave
-// internal RAM for the framebuffer (which VGA DMA needs) and later Wi-Fi.
+// internal RAM for the framebuffer (which VGA DMA needs) and Wi-Fi.
 uint8_t * allocHeat(size_t size)
 {
   uint8_t * p = (uint8_t *) heap_caps_calloc(size, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!p)
     p = (uint8_t *) heap_caps_calloc(size, 1, MALLOC_CAP_8BIT);
   return p;
+}
+
+// (Re)allocates one of the small tables, zeroed, in fast internal RAM.
+template <typename T>
+bool allocTable(T *& table, size_t count)
+{
+  heap_caps_free(table);
+  table = (T *) heap_caps_calloc(count, sizeof(T), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  return table != nullptr;
 }
 
 // xorshift32: cheap enough to call once per cell per frame. The step loops keep
@@ -40,25 +59,26 @@ inline uint32_t nextRand(uint32_t & s)
   return s;
 }
 
-// 0, 1 or 2, from bits 8-15 of r (the low 8 bits are used by coolDown()).
-inline int drift(uint32_t r)
-{
-  return (((r >> 8) & 0xff) * 3) >> 8;
-}
-
-// floor(cool + U[0,1)) averages exactly coolQ8 / 256 per cell.
+// floor(cool + U[0,1)) averages exactly coolQ8 / 256 per step. Uses the low 8
+// bits of r; the sideways drift comes from the bits above.
 inline uint8_t coolDown(int heat, int coolQ8, uint32_t r)
 {
   int h = heat - ((coolQ8 + (int) (r & 0xff)) >> 8);
   return h < 0 ? 0 : h;
 }
 
-// Heat fed in at the base of the fire, with a little flicker.
-inline uint8_t baseHeat(int source, uint32_t r)
-{
-  int h = source - (int) (r & 31);
-  return h < 0 ? 0 : h;
-}
+// Cells at the base where the flames are mostly behind the logs.
+constexpr int kHidden = logs::kCells * 3 / 4;
+
+// Where flames pass in front of the logs. Their outline is borrowed from higher
+// up, where the fire has split into tongues: from this cell up, squashed to half
+// the height and mirrored left to right so the likeness doesn't show.
+constexpr int kFrontFrom = 72;
+
+// Screen-door transparency: which of 16 levels of cover each pixel needs.
+DRAM_ATTR const uint8_t kScreen[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+
+inline float smooth(float t) { return t * t * (3 - 2 * t); }
 
 }  // namespace
 
@@ -66,27 +86,93 @@ bool Fire::begin(fabgl::VGA16Controller & display, Orientation orientation)
 {
   m_display     = &display;
   m_orientation = orientation;
-  m_width       = display.getViewPortWidth() / 2;
-  m_height      = display.getViewPortHeight() / 2;
+
+  const int w = display.getViewPortWidth() / 2;
+  const int h = display.getViewPortHeight() / 2;
+  m_lanes  = orientation == Orientation::Landscape ? w : h;
+  m_length = orientation == Orientation::Landscape ? h : w;
+  if (m_length > kMaxSegs << kSegShift || m_length < logs::kCells)
+    return false;
 
   heap_caps_free(m_heat);
   heap_caps_free(m_prev);
-  size_t size = (size_t) m_width * m_height;
+  size_t size = (size_t) m_lanes * m_length;
   m_heat = allocHeat(size);
   m_prev = allocHeat(size);
-  if (!m_heat || !m_prev)
+  if (!parallel::begin() || !m_heat || !m_prev
+      || !allocTable(m_logs, m_lanes * logs::kCells * 4)
+      || !allocTable(m_used, m_lanes) || !allocTable(m_prevUsed, m_lanes)
+      || !allocTable(m_drawn, m_lanes) || !allocTable(m_laneCool, m_lanes)
+      || !allocTable(m_laneHeat, m_lanes) || !allocTable(m_lanePull, m_lanes)
+      || !allocTable(m_noise, m_lanes * kNoiseLen)) {
+    heap_caps_free(m_heat);
+    m_heat = nullptr;  // step() checks this
     return false;
+  }
 
-  // Pick the average cooling per cell so flames reach ~kFlameReach of the
-  // screen's height as the viewer sees it. Stored in 1/256ths (see coolDown()).
-  int   flameAxis  = orientation == Orientation::Landscape ? m_height : m_width;
-  float coolPerRow = (kMaxHeat - 16) / (kFlameReach * flameAxis);
-  m_coolQ8 = (uint16_t) (coolPerRow * 256.0f + 0.5f);
+  buildShape();
+  buildNoise();
+  logs::build(m_logs, m_lanes);
 
-  for (int i = 0; i < kLevels; ++i)
+  for (int i = 0; i < kFireColours; ++i)
     display.setPaletteItem(i, kPalette[i]);
+  for (int i = 0; i < 256; ++i)
+    g_colourPair[i] = (kColour[i >> 4] << 4) | kColour[i & 15];
+  m_woodLevel = -1;
 
   return true;
+}
+
+// How hot, how tall and how strongly drawn inwards each lane is.
+void Fire::buildShape()
+{
+  // Flames stay hot while the logs hide them, so only count from there up.
+  const float coolMiddle = (kMaxHeat - 16) * kRise / (kFlameReach * m_length - kHidden);
+  for (int l = 0; l < m_lanes; ++l) {
+    // -1 .. 1 across the fire bed.
+    float u = ((l + 0.5f) / m_lanes * 2 - 1) / kBedWidth;
+    float a = fabsf(u) < 1 ? fabsf(u) : 1;
+
+    float height = kSideHeight + (1 - kSideHeight) * (1 - a * a);
+    m_laneCool[l] = (uint16_t) (coolMiddle / height * 256 + 0.5f);
+
+    float edge = (1 - a) / 0.15f;  // heat fades out over the last 15%
+    m_laneHeat[l] = (uint8_t) (255 * smooth(edge < 1 ? edge : 1) + 0.5f);
+
+    m_lanePull[l] = (int16_t) (u * kPull * 256);
+  }
+}
+
+// Two octaves of smooth noise, stretched along the flames. Wraps around in
+// the direction it scrolls.
+void Fire::buildNoise()
+{
+  constexpr int   kGridLanes = 48, kGridSegs = 16;
+  static uint8_t  grid[kGridLanes][kGridSegs];
+  for (auto & row : grid)
+    for (auto & v : row)
+      v = nextRand(m_rng[0]) >> 24;
+
+  auto sample = [&](float l, float s) {
+    int   l0 = (int) l, s0 = (int) s;
+    float fl = smooth(l - l0), fs = smooth(s - s0);
+    auto  at = [&](int i, int j) { return (float) grid[i % kGridLanes][j % kGridSegs]; };
+    float a = at(l0, s0) + (at(l0, s0 + 1) - at(l0, s0)) * fs;
+    float b = at(l0 + 1, s0) + (at(l0 + 1, s0 + 1) - at(l0 + 1, s0)) * fs;
+    return (a + (b - a) * fl) / 255;
+  };
+
+  for (int l = 0; l < m_lanes; ++l) {
+    float across = (float) l / m_lanes;
+    for (int s = 0; s < kNoiseLen; ++s) {
+      float along = (float) s / kNoiseLen;
+      float n = 0.65f * sample(across * 9, along * 8) + 0.35f * sample(across * 21 + 13, along * 16);
+      // Centre on 1x cooling and stretch, as blended noise bunches up mid-range.
+      float f = 1 + (n - 0.5f) * 3.2f * kRagged;
+      f = f < 0.25f ? 0.25f : f > 1.99f ? 1.99f : f;
+      m_noise[l * kNoiseLen + s] = (uint8_t) (f * 128);
+    }
+  }
 }
 
 void Fire::setIntensity(float intensity)
@@ -94,6 +180,41 @@ void Fire::setIntensity(float intensity)
   if (intensity < 0) intensity = 0;
   if (intensity > 1) intensity = 1;
   m_target = (uint8_t) (intensity * kMaxHeat + 0.5f);
+}
+
+// Two waves travelling up the flames, stronger towards the tips.
+void Fire::updateSway()
+{
+  const int segs = (m_length + (1 << kSegShift) - 1) >> kSegShift;
+  const float t = m_time * 0.05f;
+  for (int s = 0; s < segs; ++s) {
+    float up   = (float) s / segs;
+    float wave = sinf(up * 7 - t * 2.1f) + 0.6f * sinf(up * 15 - t * 3.7f + 1);
+    m_sway[s] = (int16_t) (256 * kSway * wave * (0.25f + up));
+  }
+}
+
+// The embers follow the fire but take their time, so they're the last thing to
+// go out. The wood is lit by them, by way of its palette entries.
+void Fire::updateGlow()
+{
+  int target = m_source > 0 ? 128 + m_source / 2 : 0;
+  if (m_glow < target)
+    m_glow = m_glow + 3 < target ? m_glow + 3 : target;
+  else if (m_glow > target && (m_time & 1))
+    --m_glow;
+
+  int level = (m_glow + 31) >> 5;  // 0 .. 8
+  if (level > 5)
+    level = 5;
+  if (level == m_woodLevel)
+    return;
+  m_woodLevel = level;
+  for (int i = 0; i < logs::kWoodColours; ++i) {
+    const uint8_t * c = logs::kWood[i];
+    m_display->setPaletteItem(logs::kFirstWood + i,
+      fabgl::RGB888(c[0] * level / 5, c[1] * level / 5, c[2] * level / 5));
+  }
 }
 
 void Fire::step()
@@ -109,114 +230,215 @@ void Fire::step()
   else if (m_source > target)
     m_source = m_source - kRamp > target ? m_source - kRamp : target;
 
-  uint8_t * t = m_prev;
+  uint8_t * heat = m_prev;
   m_prev = m_heat;
-  m_heat = t;
+  m_heat = heat;
+  uint16_t * used = m_prevUsed;
+  m_prevUsed = m_used;
+  m_used     = used;
 
-  if (m_orientation == Orientation::Landscape)
-    stepRising();
-  else
-    stepSideways();
+  ++m_time;
+  updateSway();
+  updateGlow();
+
+  // Lanes only read the previous frame, so they can be done in any order; but
+  // drawing one needs the next one too, so that waits until all are done.
+  constexpr int kChunk = 6;
+  parallel::run(m_lanes, kChunk, [](void * self, int worker, int from, int to) {
+    Fire & f = *(Fire *) self;
+    for (int l = from; l < to; ++l)
+      f.stepLane(l, f.m_rng[worker]);
+  }, this);
+  parallel::run(m_lanes, kChunk, [](void * self, int, int from, int to) {
+    for (int l = from; l < to; ++l)
+      ((Fire *) self)->drawLane(l);
+  }, this);
+
+  bool any = false;
+  for (int l = 0; l < m_lanes; ++l)
+    any |= m_used[l] != 0;
+  m_anyHeat = any;
 }
 
-// Landscape: the base is the bottom row and heat moves up one row per step,
-// drifting left or right at random.
-void Fire::stepRising()
+// Heat climbs kRise cells, coming from one of five neighbouring lanes picked at
+// random around the local drift, and cools a little on the way.
+void Fire::stepLane(int lane, uint32_t & rngState)
 {
-  const int width  = m_width;
-  const int coolQ8 = m_coolQ8;
-  uint32_t  rng    = m_rng;
-  uint32_t  any    = 0;
+  const uint8_t * src[5];
+  int top = 0;
+  for (int i = 0; i < 5; ++i) {
+    int l = lane + i - 2;
+    l = l < 0 ? 0 : l >= m_lanes ? m_lanes - 1 : l;
+    src[i] = m_prev + l * m_length - kRise;
+    if (m_prevUsed[l] > top)
+      top = m_prevUsed[l];
+  }
+  // Nothing can have climbed past here, so there's no need to look.
+  int end = top + kRise;
+  if (end > m_length)
+    end = m_length;
 
-  for (int y = 0; y < m_height - 1; ++y) {
-    uint8_t *       dst = m_heat + y * width;
-    const uint8_t * src = m_prev + (y + 1) * width;
-    for (int x = 0; x < width; ++x) {
-      uint32_t r  = nextRand(rng);
-      int      sx = x + drift(r) - 1;
-      if (sx < 0)      sx = 0;
-      if (sx >= width) sx = width - 1;
-      uint8_t h = coolDown(src[sx], coolQ8, r);
-      dst[x] = h;
-      any   |= h;
-    }
-    if (y > 0)
-      drawRow(y - 1);
+  uint8_t *       dst   = m_heat + lane * m_length;
+  const uint8_t * noise = m_noise + lane * kNoiseLen;
+  const int       cool  = m_laneCool[lane];
+  const int       pull  = m_lanePull[lane];
+  uint32_t        rng   = rngState;
+
+  // The base, flaring and dimming slowly.
+  int flare = 256 - noise[(m_time >> 2) % kNoiseLen] / 3;
+  int base  = (m_source * m_laneHeat[lane] >> 8) * flare >> 8;
+  for (int d = 0; d < kRise; ++d) {
+    int h = base - (int) (nextRand(rng) & 31);
+    dst[d] = h < 0 ? 0 : h;
   }
 
-  uint8_t * bottom = m_heat + (m_height - 1) * width;
-  for (int x = 0; x < width; ++x) {
-    bottom[x] = baseHeat(m_source, nextRand(rng));
-    any      |= bottom[x];
-  }
-  drawRow(m_height - 2);
-  drawRow(m_height - 1);
-
-  m_rng     = rng;
-  m_anyHeat = any != 0;
-}
-
-// Portrait: the base is the first or last column, and heat moves one cell
-// along the row per step, drifting to the row above or below at random. Every
-// read is from one of three neighbouring rows of the previous frame, so memory
-// access stays sequential.
-void Fire::stepSideways()
-{
-  // Clockwise: the viewer's top is x = 0, so the base is the last column and
-  // heat flows towards lower x. Counter-clockwise is the mirror image.
-  const bool cw    = m_orientation == Orientation::PortraitClockwise;
-  const int  from  = cw ? 1 : -1;          // offset to the cell heat comes from
-  const int  base  = cw ? m_width - 1 : 0;
-  const int  first = cw ? 0 : 1;
-  const int  last  = cw ? m_width - 2 : m_width - 1;
-
-  const int coolQ8 = m_coolQ8;
-  uint32_t  rng    = m_rng;
-  uint32_t  any    = 0;
-
-  for (int y = 0; y < m_height; ++y) {
-    const uint8_t * rows[3] = {
-      m_prev + (y > 0 ? y - 1 : y) * m_width + from,
-      m_prev + y * m_width + from,
-      m_prev + (y < m_height - 1 ? y + 1 : y) * m_width + from,
-    };
-    uint8_t * dst = m_heat + y * m_width;
-    for (int x = first; x <= last; ++x) {
+  // The noise climbs a little slower than the heat does.
+  constexpr int kSeg = 1 << kSegShift;
+  const uint32_t scroll = m_time * kRise * 3 / 4;
+  for (int d = kRise; d < end; ) {
+    uint32_t n    = (uint32_t) d - scroll;
+    int      stop = d + kSeg - (int) (n & (kSeg - 1));
+    if (stop > end)
+      stop = end;
+    int coolQ8 = cool * noise[(n >> kSegShift) % kNoiseLen] >> 7;
+    if (d < kHidden)
+      coolQ8 >>= 3;
+    // In 1/256 lanes, 512 being straight up. The random part only dithers
+    // between the two nearest lanes; more than that frays the flames' edges.
+    int drift = 512 + pull + m_sway[d >> kSegShift];
+    drift = drift < 0 ? 0 : drift > 1024 ? 1024 : drift;
+    for (; d < stop; ++d) {
       uint32_t r = nextRand(rng);
-      uint8_t  h = coolDown(rows[drift(r)][x], coolQ8, r);
-      dst[x] = h;
-      any   |= h;
+      dst[d] = coolDown(src[(((r >> 8) & 0xff) + drift) >> 8][d], coolQ8, r);
     }
-    dst[base] = baseHeat(m_source, nextRand(rng));
-    any      |= dst[base];
-    if (y > 0)
-      drawRow(y - 1);
   }
-  drawRow(m_height - 1);
+  rngState = rng;
 
-  m_rng     = rng;
-  m_anyHeat = any != 0;
+  // Wipe what this buffer still holds above that from two frames ago.
+  if (end < kRise)
+    end = kRise;
+  if (m_used[lane] > end)
+    memset(dst + end, 0, m_used[lane] - end);
+  while (end > 0 && dst[end - 1] == 0)
+    --end;
+  m_used[lane] = end;
 }
 
 // VGA16 packs two pixels per byte, even x in the high nibble, so a cell is one
-// byte on each of two scanlines. The cell's own heat goes in its top-left pixel
-// and the other three are averages with the cells to the right and below.
-void Fire::drawRow(int y)
+// byte on each of two scanlines. The cell's own heat goes in one pixel and the
+// other three are averages with the cell above, the next lane, and both. Near
+// the base, the logs go on top.
+void Fire::drawLane(int lane)
 {
-  uint8_t *       top    = m_display->getScanline(y * 2);
-  uint8_t *       bottom = m_display->getScanline(y * 2 + 1);
-  const uint8_t * heat   = m_heat + y * m_width;
-  const uint8_t * below  = y < m_height - 1 ? heat + m_width : heat;
+  const int       nextLane = lane < m_lanes - 1 ? lane + 1 : lane;
+  const uint8_t * heat     = m_heat + lane * m_length;
+  const uint8_t * next     = m_heat + nextLane * m_length;
+
+  const int used  = m_used[lane] > m_used[nextLane] ? m_used[lane] : m_used[nextLane];
+  const int drawn = m_drawn[lane];
+  int       end   = used > drawn ? used : drawn;  // also clears what's gone out
+  if (end < logs::kCells)
+    end = logs::kCells;
+  m_drawn[lane] = used;
 
   uint32_t a = heat[0];
-  uint32_t c = below[0];
-  for (int x = 0; x < m_width; ++x) {
-    int      next = x < m_width - 1 ? x + 1 : x;
-    uint32_t b    = heat[next];
-    uint32_t d    = below[next];
-    top[x]    = (a & 0xf0) | ((a + b) >> 5);
-    bottom[x] = (((a + c) >> 1) & 0xf0) | ((a + b + c + d) >> 6);
+  uint32_t c = next[0];
+
+  // Portrait: a lane is a pair of scanlines. Clockwise has the base at the last
+  // column, counter-clockwise at the first.
+  const bool landscape = m_orientation == Orientation::Landscape;
+  const bool cw  = m_orientation == Orientation::PortraitClockwise;
+  const int  inc = cw ? -1 : 1;
+  const int  x0  = cw ? m_length - 1 : 0;
+  uint8_t * row0 = landscape ? nullptr : m_display->getScanline(lane * 2) + x0;
+  uint8_t * row1 = landscape ? nullptr : m_display->getScanline(lane * 2 + 1) + x0;
+
+  // The four pixels are: near and far from the base in this half of the lane,
+  // then near and far in the other half.
+  auto put = [&](int d, uint32_t n0, uint32_t f0, uint32_t n1, uint32_t f1) {
+    if (landscape) {
+      int y = (m_length - 1 - d) * 2;
+      m_display->getScanline(y + 1)[lane] = (n0 << 4) | n1;
+      m_display->getScanline(y)[lane]     = (f0 << 4) | f1;
+    } else {
+      *row0 = cw ? (f0 << 4) | n0 : (n0 << 4) | f0;
+      *row1 = cw ? (f1 << 4) | n1 : (n1 << 4) | f1;
+      row0 += inc;
+      row1 += inc;
+    }
+  };
+
+  // Flames in front of the logs, for this half of the lane and the other.
+  const int       mirror   = m_lanes - 1 - lane;
+  const uint8_t * front[2] = {
+    m_heat + mirror * m_length + kFrontFrom,
+    m_heat + (mirror > 0 ? mirror - 1 : 0) * m_length + kFrontFrom,
+  };
+
+  const int frontEnd = m_length - kFrontFrom;
+  int       pulse    = 0;
+
+  // The logs, with flames behind, around and in front of them.
+  const uint8_t * log   = m_logs + lane * logs::kCells * 4;
+  const uint8_t * noise = m_noise + lane * kNoiseLen;
+  int d = 0;
+  for (; d < logs::kCells; ++d, log += 4) {
+    uint32_t b = heat[d + 1 < m_length ? d + 1 : d];
+    uint32_t e = next[d + 1 < m_length ? d + 1 : d];
+    const uint32_t behind[4] = {a, (a + b) >> 1, (a + c) >> 1, (a + b + c + e) >> 2};
+    uint32_t       px[4];
+    // Embers pulse slowly, each patch in its own time.
+    if ((d & 3) == 0)
+      pulse = m_glow * (330 - noise[((m_time >> 3) + (d >> 2) * 5) % kNoiseLen]) >> 8;
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t what = log[i];
+      if (what == logs::kClear) {
+        px[i] = kColour[behind[i] >> 4];
+        continue;
+      }
+
+      // The thicker the flame in front, the less of the log shows through. Heat
+      // fades with height, so ask for less of it higher up.
+      const int y = d * 2 + (i & 1);
+      if (y < frontEnd) {
+        int thick = (front[i >> 1][y] - (132 - y * 7 / 8)) * 3;
+        if (thick > 255)
+          thick = 255;
+        if (thick > 0 && thick * kFront >> 8 >= kScreen[y & 3][(lane * 2 + (i >> 1)) & 3]) {
+          // Red where thin to orange in the middle. Not yellow: in a screen of
+          // dots over black that turns green.
+          px[i] = kColour[(100 + (thick * 5 >> 4)) >> 4];
+          continue;
+        }
+      }
+
+      if (what >= logs::kEmber) {
+        uint32_t h = what * pulse >> 8;
+        px[i] = kColour[h > 255 ? 15 : h >> 4];
+      } else {
+        px[i] = what == logs::kBlack ? 0 : what;
+      }
+    }
+    put(d, px[0], px[1], px[2], px[3]);
     a = b;
-    c = d;
+    c = e;
+  }
+
+  // Flames only.
+  for (; d < end; ++d) {
+    int      up = d < m_length - 1 ? d + 1 : d;
+    uint32_t b  = heat[up];
+    uint32_t e  = next[up];
+    uint32_t ab = (a + b) >> 5, ac = (a + c) >> 5, all = (a + b + c + e) >> 6;
+    if (landscape) {
+      put(d, kColour[a >> 4], kColour[ab], kColour[ac], kColour[all]);
+    } else {
+      *row0 = g_colourPair[cw ? (ab << 4) | (a >> 4) : (a & 0xf0) | ab];
+      *row1 = g_colourPair[cw ? (all << 4) | ac : (ac << 4) | all];
+      row0 += inc;
+      row1 += inc;
+    }
+    a = b;
+    c = e;
   }
 }
