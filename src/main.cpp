@@ -30,8 +30,21 @@ Fire                   fire;
 
 constexpr uint32_t kFrameMs = 33;  // ~30 fps cap; a slower step looks more like real flames
 
+// A VGA monitor finds the edges of the picture by looking for where it stops
+// being black, usually when the signal comes back. A fire growing from black
+// doesn't show it any edges and it can end up misaligned, so draw a border for
+// as long as a monitor may take to wake up and settle.
+constexpr uint32_t kEdgesMs = 10000;
+
+uint32_t edgesStart  = 0;
 uint32_t frames      = 0;
 uint32_t statsStart  = 0;
+
+void showEdges()
+{
+  fire.showEdges(true);
+  edgesStart = millis();
+}
 
 }  // namespace
 
@@ -56,7 +69,9 @@ void setup()
   if (!sound::begin())
     Serial.println("espfireplace: no sound");
 
-  net::begin(fire);
+  net::begin(fire);  // also restores whether the fire is on
+  if (fire.wantsHeat())
+    showEdges();
   statsStart = millis();
 }
 
@@ -71,6 +86,7 @@ void loop()
       return;
     }
     Serial.println("espfireplace: waking monitor");
+    showEdges();
     monitor_power::wake();
     frames     = 0;
     statsStart = millis();
@@ -82,6 +98,8 @@ void loop()
   }
 
   uint32_t start = millis();
+  if (fire.showingEdges() && start - edgesStart >= kEdgesMs)
+    fire.showEdges(false);
   fire.step();
   sound::setFire(fire.size());
   uint32_t spent = millis() - start;

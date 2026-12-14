@@ -252,14 +252,48 @@ void Fire::step()
       f.stepLane(l, f.m_rng[worker]);
   }, this);
   parallel::run(m_lanes, kChunk, [](void * self, int, int from, int to) {
-    for (int l = from; l < to; ++l)
-      ((Fire *) self)->drawLane(l);
+    Fire & f = *(Fire *) self;
+    for (int l = from; l < to; ++l) {
+      f.drawLane(l);
+      if (f.m_edges)
+        f.drawEdges(l);
+    }
   }, this);
 
   bool any = false;
   for (int l = 0; l < m_lanes; ++l)
     any |= m_used[l] != 0;
   m_anyHeat = any;
+}
+
+void Fire::showEdges(bool show)
+{
+  // Have the lanes redrawn in full once, to wipe the border off.
+  if (m_edges && !show)
+    for (int l = 0; l < m_lanes; ++l)
+      m_drawn[l] = m_length;
+  m_edges = show;
+}
+
+// This lane's part of the border, two pixels thick. Done lane by lane, right
+// after the lane itself, so that the border doesn't flicker.
+void Fire::drawEdges(int lane)
+{
+  constexpr uint8_t kWhite = (kFireColours - 1) * 0x11;
+  const bool outer = lane == 0 || lane == m_lanes - 1;
+  if (m_orientation == Orientation::Landscape) {
+    const int height = m_length * 2;
+    for (int y = 0; y < height; ++y)
+      if (outer || y < 2 || y >= height - 2)
+        m_display->getScanline(y)[lane] = kWhite;
+  } else {
+    for (int y = lane * 2; y < lane * 2 + 2; ++y) {
+      uint8_t * row = m_display->getScanline(y);
+      if (outer)
+        memset(row, kWhite, m_length);
+      row[0] = row[m_length - 1] = kWhite;
+    }
+  }
 }
 
 // Heat climbs kRise cells, coming from one of five neighbouring lanes picked at

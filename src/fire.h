@@ -45,6 +45,11 @@ public:
   // Advances the simulation one step and writes it to the screen.
   void step();
 
+  // Draws a thin bright border along the edges of the picture, for the monitor
+  // to line itself up with. Call from the same task as step().
+  void showEdges(bool show);
+  bool showingEdges() const { return m_edges; }
+
   // 0 = fire dies down, 1 = full blaze. The fire eases towards the new level
   // over a few seconds. Safe to call from another task or core.
   void setIntensity(float intensity);
@@ -69,6 +74,7 @@ private:
   void updateSway();
   void updateGlow();
   void stepLane(int lane, uint32_t & rng);
+  void drawEdges(int lane);
   void drawLane(int lane);   // blends into lane + 1, which must be up to date
 
   fabgl::VGA16Controller * m_display = nullptr;
@@ -95,6 +101,7 @@ private:
   volatile uint8_t m_target = kMaxHeat;  // m_source eases towards this
   uint8_t   m_glow   = 0;         // how brightly the logs and embers glow
   int       m_woodLevel = -1;     // brightness the wood colours were last set to
+  bool      m_edges = false;      // draw the border?
   bool      m_anyHeat = true;     // did the last step leave any heat on screen?
   uint32_t  m_time   = 0;         // steps since start
   uint32_t  m_rng[parallel::kWorkers] = {0x9E3779B9u, 0x7F4A7C15u};
