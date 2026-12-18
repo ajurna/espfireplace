@@ -4,6 +4,7 @@
 #include <Preferences.h>
 
 #include "driver/i2s.h"
+#include "esp_task_wdt.h"
 
 #include "crackle.h"
 
@@ -21,7 +22,9 @@ int     g_volume = 80;
 void soundTask(void *)
 {
   static uint16_t buffer[kFrames * 2];
+  esp_task_wdt_add(nullptr);
   for (;;) {
+    esp_task_wdt_reset();
     // The DAC takes the top byte of each 16 bit sample. Left and right are the
     // same; only the one for GPIO 25 is switched on.
     for (int i = 0; i < kFrames; ++i)

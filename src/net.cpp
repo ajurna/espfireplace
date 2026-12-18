@@ -7,6 +7,9 @@
 #include <PubSubClient.h>
 #include <WiFi.h>
 
+#include "esp_system.h"
+#include "esp_task_wdt.h"
+
 #include "fire.h"
 #include "sound.h"
 
@@ -21,6 +24,12 @@ constexpr const char * kDeviceName     = "Fireplace";
 constexpr const char * kHaStatusTopic  = "homeassistant/status";
 constexpr uint32_t     kRetryMs        = 5000;
 constexpr uint32_t     kSaveDelayMs    = 2000;
+constexpr uint32_t     kDiagMs         = 60 * 1000;
+// Wi-Fi reconnects by itself, but not always. After this long without it, start
+// over; after the longer one, restart the board. The same if MQTT won't connect
+// even though Wi-Fi is up.
+constexpr uint32_t     kWifiKickMs     = 2 * 60 * 1000;
+constexpr uint32_t     kRestartMs      = 30 * 60 * 1000;
 
 Fire *       g_fire = nullptr;
 WiFiClient   g_wifiClient;
@@ -35,6 +44,7 @@ String g_discoveryTopic;
 String g_volumeCmdTopic;
 String g_volumeStateTopic;
 String g_volumeDiscoveryTopic;
+String g_diagTopic;
 
 // What Home Assistant last asked for. Remembered across restarts, so a power
 // cut doesn't light a fire that was off.
@@ -93,6 +103,22 @@ void publishVolume()
   g_mqtt.publish(g_volumeStateTopic.c_str(), String(sound::volume()).c_str(), true);
 }
 
+// For the diagnostic sensors in Home Assistant: how the board is doing, so a
+// crash or a slow leak leaves a trace.
+void publishDiag()
+{
+  JsonDocument doc;
+  doc["uptime"]       = (uint32_t) (esp_timer_get_time() / 1000000);
+  doc["free_memory"]  = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+  doc["lowest_free"]  = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+  doc["largest_free"] = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+  doc["wifi_signal"]  = WiFi.RSSI();
+  doc["restart"]      = restartReason();
+  char buf[192];
+  size_t n = serializeJson(doc, buf, sizeof buf);
+  g_mqtt.publish(g_diagTopic.c_str(), (const uint8_t *) buf, n, true);
+}
+
 void addDevice(JsonDocument & doc)
 {
   JsonObject dev = doc["device"].to<JsonObject>();
@@ -142,6 +168,35 @@ void publishDiscovery()
   vol["icon"]                = "mdi:volume-high";
   addDevice(vol);
   publishConfig(g_volumeDiscoveryTopic, vol);
+
+  struct Sensor { const char * key, * name, * unit, * deviceClass, * icon; };
+  static const Sensor kSensors[] = {
+    {"uptime",       "Uptime",              "s",   "duration",        nullptr},
+    {"free_memory",  "Free memory",         "B",   "data_size",       "mdi:memory"},
+    {"lowest_free",  "Lowest free memory",  "B",   "data_size",       "mdi:memory"},
+    {"largest_free", "Largest free block",  "B",   "data_size",       "mdi:memory"},
+    {"wifi_signal",  "Wi-Fi signal",        "dBm", "signal_strength", nullptr},
+    {"restart",      "Last restart reason", nullptr, nullptr,         "mdi:restart-alert"},
+  };
+  for (const Sensor & s : kSensors) {
+    JsonDocument d;
+    d["name"]               = s.name;
+    d["unique_id"]          = g_deviceId + "_" + s.key;
+    d["state_topic"]        = g_diagTopic;
+    d["value_template"]     = String("{{ value_json.") + s.key + " }}";
+    d["availability_topic"] = g_availTopic;
+    d["entity_category"]    = "diagnostic";
+    if (s.unit) {
+      d["unit_of_measurement"] = s.unit;
+      d["state_class"]         = "measurement";
+    }
+    if (s.deviceClass)
+      d["device_class"] = s.deviceClass;
+    if (s.icon)
+      d["icon"] = s.icon;
+    addDevice(d);
+    publishConfig("homeassistant/sensor/" + g_deviceId + "_" + s.key + "/config", d);
+  }
 }
 
 void onMessage(char * topic, uint8_t * payload, unsigned int length)
@@ -152,6 +207,7 @@ void onMessage(char * topic, uint8_t * payload, unsigned int length)
       publishDiscovery();
       publishState();
       publishVolume();
+      publishDiag();
     }
     return;
   }
@@ -199,6 +255,7 @@ bool connectMqtt()
   publishDiscovery();
   publishState();
   publishVolume();
+  publishDiag();
   return true;
 }
 
@@ -230,6 +287,7 @@ void netTask(void *)
   g_volumeCmdTopic       = g_deviceId + "/volume/set";
   g_volumeStateTopic     = g_deviceId + "/volume/state";
   g_volumeDiscoveryTopic = "homeassistant/number/" + g_deviceId + "/config";
+  g_diagTopic            = g_deviceId + "/diagnostics";
 
   g_mqtt.setServer(MQTT_HOST, MQTT_PORT);
   g_mqtt.setCallback(onMessage);
@@ -241,8 +299,16 @@ void netTask(void *)
   bool     wasConnected = false;
   bool     otaStarted   = false;
   uint32_t lastMqttTry  = 0;
+  uint32_t lastDiag     = 0;
+  uint32_t lastOnline   = millis();  // last time MQTT was connected, or start
+  uint32_t lastWifi     = millis();  // last time Wi-Fi was up, or kicked
+
+  esp_task_wdt_add(nullptr);
 
   for (;;) {
+    esp_task_wdt_reset();
+    uint32_t now = millis();
+
     bool connected = WiFi.status() == WL_CONNECTED;
     if (connected != wasConnected) {
       if (connected)
@@ -250,6 +316,23 @@ void netTask(void *)
       else
         Serial.println("net: Wi-Fi lost, reconnecting");
       wasConnected = connected;
+    }
+
+    if (connected)
+      lastWifi = now;
+    else if (now - lastWifi >= kWifiKickMs) {
+      Serial.println("net: Wi-Fi still down, starting over");
+      WiFi.disconnect();
+      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+      lastWifi = now;
+    }
+
+    if (g_mqtt.connected())
+      lastOnline = now;
+    else if (now - lastOnline >= kRestartMs) {
+      Serial.println("net: offline for too long, restarting");
+      Serial.flush();
+      ESP.restart();
     }
 
     if (connected) {
@@ -264,6 +347,11 @@ void netTask(void *)
         connectMqtt();
       }
       g_mqtt.loop();
+
+      if (g_mqtt.connected() && now - lastDiag >= kDiagMs) {
+        lastDiag = now;
+        publishDiag();
+      }
     }
 
     saveStateIfSettled();
@@ -273,6 +361,22 @@ void netTask(void *)
 }
 
 }  // namespace
+
+const char * restartReason()
+{
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   return "power on";
+    case ESP_RST_SW:        return "restarted by the firmware";
+    case ESP_RST_PANIC:     return "crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:       return "watchdog (something hung)";
+    case ESP_RST_BROWNOUT:  return "brownout (power dipped)";
+    case ESP_RST_EXT:       return "reset pin";
+    case ESP_RST_DEEPSLEEP: return "deep sleep";
+    default:                return "unknown";
+  }
+}
 
 void begin(Fire & fire)
 {

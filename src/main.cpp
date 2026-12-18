@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 
+#include "esp_task_wdt.h"
+
 #include "fabgl.h"
 #include "fire.h"
 #include "load_config.h"
@@ -28,6 +30,7 @@ Fire                   fire;
 // If the monitor won't lock on to the mode above, fall back to VGA_640x480_60Hz.
 #define DISPLAY_MODE MODE_640x360_60Hz
 
+constexpr uint32_t kWatchdogS = 60;  // long enough for a slow MQTT connect
 constexpr uint32_t kFrameMs = 33;  // ~30 fps cap; a slower step looks more like real flames
 
 // A VGA monitor finds the edges of the picture by looking for where it stops
@@ -51,6 +54,12 @@ void showEdges()
 void setup()
 {
   Serial.begin(115200);
+  Serial.printf("espfireplace: started, last restart: %s\n", net::restartReason());
+
+  // Restart if the drawing, network or sound task stops for this long, rather
+  // than sit there frozen. Each task signs itself up.
+  esp_task_wdt_init(kWatchdogS, true);
+  esp_task_wdt_add(nullptr);
 
   // The ESP32-SBC-FabGL is wired to FabGL's default VGA pins, so begin() with
   // no arguments is right for this board.
@@ -77,6 +86,8 @@ void setup()
 
 void loop()
 {
+  esp_task_wdt_reset();
+
   // Once the fire has burnt out, let the monitor sleep; wake it as soon as
   // the fire is turned back on, so it grows from black while the monitor
   // comes up.
