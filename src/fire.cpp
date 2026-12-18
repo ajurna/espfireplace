@@ -24,6 +24,12 @@ const fabgl::RGB888 kPalette[kFireColours] = {
   {255, 255, 170}, {255, 255, 255},
 };
 
+// The border for the monitor to line itself up with, see showEdges(). This is the
+// darkest grey there is: the next step down is black.
+constexpr int kEdgeColour = logs::kFirstWood + logs::kWoodColours;
+static_assert(kEdgeColour < 16, "no palette entry left for the border");
+const fabgl::RGB888 kEdgeGrey = {85, 85, 85};
+
 // Heat / 16 to palette entry.
 DRAM_ATTR const uint8_t kColour[16] = {0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9};
 
@@ -118,6 +124,7 @@ bool Fire::begin(fabgl::VGA16Controller & display, Orientation orientation)
 
   for (int i = 0; i < kFireColours; ++i)
     display.setPaletteItem(i, kPalette[i]);
+  display.setPaletteItem(kEdgeColour, kEdgeGrey);
   for (int i = 0; i < 256; ++i)
     g_colourPair[i] = (kColour[i >> 4] << 4) | kColour[i & 15];
   m_woodLevel = -1;
@@ -279,19 +286,19 @@ void Fire::showEdges(bool show)
 // after the lane itself, so that the border doesn't flicker.
 void Fire::drawEdges(int lane)
 {
-  constexpr uint8_t kWhite = (kFireColours - 1) * 0x11;
+  constexpr uint8_t kPair = kEdgeColour * 0x11;  // two pixels
   const bool outer = lane == 0 || lane == m_lanes - 1;
   if (m_orientation == Orientation::Landscape) {
     const int height = m_length * 2;
     for (int y = 0; y < height; ++y)
       if (outer || y < 2 || y >= height - 2)
-        m_display->getScanline(y)[lane] = kWhite;
+        m_display->getScanline(y)[lane] = kPair;
   } else {
     for (int y = lane * 2; y < lane * 2 + 2; ++y) {
       uint8_t * row = m_display->getScanline(y);
       if (outer)
-        memset(row, kWhite, m_length);
-      row[0] = row[m_length - 1] = kWhite;
+        memset(row, kPair, m_length);
+      row[0] = row[m_length - 1] = kPair;
     }
   }
 }

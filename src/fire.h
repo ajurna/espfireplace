@@ -45,7 +45,7 @@ public:
   // Advances the simulation one step and writes it to the screen.
   void step();
 
-  // Draws a thin bright border along the edges of the picture, for the monitor
+  // Draws a thin dark grey border along the edges of the picture, for the monitor
   // to line itself up with. Call from the same task as step().
   void showEdges(bool show);
   bool showingEdges() const { return m_edges; }
